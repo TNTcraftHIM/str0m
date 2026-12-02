@@ -918,6 +918,8 @@ pub struct Rtc {
     state: RtcState,
     ice: IceAgent,
     dtls: Dtls,
+    // SDP and SCTP use the negotiated role before the first handshake flight.
+    pending_dtls_role: Option<bool>,
     dtls_connected: bool,
     dtls_buf: Vec<u8>,
     next_dtls_timeout: Option<Instant>,
@@ -1296,6 +1298,7 @@ impl Rtc {
                 mtu,
             )
             .expect("DTLS to init without problem"),
+            pending_dtls_role: None,
             dtls_connected: false,
             dtls_buf: vec![0; 2000],
             next_dtls_timeout: None,
@@ -1528,17 +1531,25 @@ impl Rtc {
         self.session.media_by_mid(mid)
     }
 
+    fn dtls_role(&self) -> Option<bool> {
+        self.dtls.is_active().or(self.pending_dtls_role)
+    }
+
     fn init_dtls(&mut self, active: bool) -> Result<(), RtcError> {
-        if self.dtls.is_inited() {
+        if self.dtls_role().is_some() {
             return Ok(());
         }
+        self.start_dtls(active, self.last_now)
+    }
 
+    fn start_dtls(&mut self, active: bool, now: Instant) -> Result<(), RtcError> {
+        self.pending_dtls_role = None;
         debug!("DTLS setup is: {:?}", active);
         self.dtls.set_active(active);
 
         // Initialize the DTLS state (client or server) before any operations
         // This ensures internal state like random (client) or last_now (server) is initialized
-        self.dtls.handle_timeout(self.last_now)?;
+        self.dtls.handle_timeout(now)?;
 
         if active {
             // Drive handshake by sending an empty packet to trigger ClientHello
@@ -1678,6 +1689,13 @@ impl Rtc {
                     });
                 }
             }
+        }
+
+        if self.pending_dtls_role == Some(true)
+            && self.state == RtcState::Alive
+            && self.has_send_consent()
+        {
+            self.start_dtls(true, self.last_now)?;
         }
 
         // Handle DTLS timeout before polling output so any retransmit packets
@@ -2189,6 +2207,13 @@ impl Rtc {
         };
 
         self.peer_bytes_rx += bytes_rx as u64;
+
+        if self.pending_dtls_role == Some(false)
+            && self.state == RtcState::Alive
+            && matches!(r.contents.inner, Dtls(_))
+        {
+            self.start_dtls(false, recv_time.max(self.last_now))?;
+        }
 
         // Disjoint borrows so each subsystem gets its own armed `Wake`.
         let Rtc {

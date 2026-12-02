@@ -110,14 +110,14 @@ impl<'a> SdpApi<'a> {
             }
         }
 
-        if !self.rtc.dtls.is_inited() {
+        if self.rtc.dtls_role().is_none() {
             // The side that makes the first offer is the controlling side, unless they
             // are ICE Lite, in which case the roles are reversed (see RFC 5245).
             self.rtc.ice.set_controlling(offer.session.ice_lite());
         }
 
         // Ensure setup=active/passive is corresponding remote and init dtls.
-        init_dtls(&mut self.rtc, &offer)?;
+        set_dtls_role(&mut self.rtc, &offer);
 
         let remote_max_message_size = extract_max_message_size(offer.media_lines.iter());
 
@@ -130,7 +130,7 @@ impl<'a> SdpApi<'a> {
         apply_offer(&mut self.rtc.session, offer)?;
 
         // Handle potentially new m=application line.
-        let client = self.rtc.dtls.is_active().expect("DTLS active to be set");
+        let client = self.rtc.dtls_role().expect("DTLS active to be set");
 
         // Generate local sctp-init for the answer:
         // When the remote included a=sctp-init, we reciprocate (§5.4).
@@ -196,7 +196,7 @@ impl<'a> SdpApi<'a> {
         add_ice_details(&mut self.rtc, &answer, Some(&pending))?;
 
         // Ensure setup=active/passive is corresponding remote and init dtls.
-        init_dtls(&mut self.rtc, &answer)?;
+        set_dtls_role(&mut self.rtc, &answer);
 
         if self.rtc.remote_fingerprint.is_none() {
             if let Some(f) = answer.fingerprint() {
@@ -226,7 +226,7 @@ impl<'a> SdpApi<'a> {
         apply_answer(&mut self.rtc.session, pending.changes, answer)?;
 
         // Handle potentially new m=application line.
-        let client = self.rtc.dtls.is_active().expect("DTLS to be inited");
+        let client = self.rtc.dtls_role().expect("DTLS to be inited");
 
         if expected_snap_answer && !has_snap {
             debug!("Remote answer did not accept SNAP, falling back to regular SCTP handshake");
@@ -656,7 +656,7 @@ fn apply_direct_changes(rtc: &mut Rtc, mut changes: Changes) {
 }
 
 fn create_offer(rtc: &mut Rtc, changes: &Changes) -> SdpOffer {
-    if !rtc.dtls.is_inited() {
+    if rtc.dtls_role().is_none() {
         // The side that makes the first offer is the controlling side, unless they
         // are ICE Lite, in which case the roles are reversed (see RFC 5245).
         rtc.ice.set_controlling(!rtc.ice.ice_lite());
@@ -724,7 +724,7 @@ fn add_ice_details(
     Ok(())
 }
 
-fn init_dtls(rtc: &mut Rtc, remote_sdp: &Sdp) -> Result<(), RtcError> {
+fn set_dtls_role(rtc: &mut Rtc, remote_sdp: &Sdp) {
     let setup = match remote_sdp.setup() {
         Some(v) => match v {
             // Remote being ActPass, we take Passive role.
@@ -738,10 +738,9 @@ fn init_dtls(rtc: &mut Rtc, remote_sdp: &Sdp) -> Result<(), RtcError> {
         }
     };
 
-    let active = setup == Setup::Active;
-    rtc.init_dtls(active)?;
-
-    Ok(())
+    if rtc.dtls_role().is_none() {
+        rtc.pending_dtls_role = Some(setup == Setup::Active);
+    }
 }
 
 /// Shared logic for processing a remote `a=sctp-init` attribute from an offer or answer.
@@ -1619,7 +1618,7 @@ impl<'a, 'b> AsSdpParams<'a, 'b> {
             Setup::ActPass
         } else {
             // This is an answer — use the negotiated DTLS role
-            match rtc.dtls.is_active() {
+            match rtc.dtls_role() {
                 Some(true) => Setup::Active,
                 Some(false) => Setup::Passive,
                 None => Setup::ActPass,
