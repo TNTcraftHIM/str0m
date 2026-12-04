@@ -201,6 +201,28 @@ fn ice_trickle_incremental_candidates() -> Result<(), RtcError> {
         initial_send_addr, final_send_addr
     );
 
+    // A previously observed direct route cannot justify cancellation after
+    // the same RTC selects the surviving relay candidates.
+    let old_direct = l.rtc.consented_send_path().expect("consented host candidates");
+    assert_eq!((old_direct.source, old_direct.destination), (l_host_addr, r_host_addr));
+    assert_eq!((old_direct.local_kind, old_direct.remote_kind), (str0m::CandidateKind::Host, str0m::CandidateKind::Host));
+    assert!(l.rtc.direct_api().invalidate_candidate(&l_host));
+    assert!(r.rtc.direct_api().invalidate_candidate(&r_host));
+    let (offer,pending) = { let mut api=l.rtc.sdp_api(); api.ice_restart(true); api.apply().unwrap() };
+    let answer=r.rtc.sdp_api().accept_offer(offer)?;
+    l.rtc.sdp_api().accept_answer(pending,answer)?;
+    assert!(l.rtc.consented_send_path().is_none());
+    let start = l.duration();
+    loop {
+        progress(&mut l, &mut r)?;
+        if l.rtc.consented_send_path().is_some_and(|path|
+            (path.source, path.destination) == (l_relay_addr, r_relay_addr) && path.local_kind == str0m::CandidateKind::Relayed && path.remote_kind == str0m::CandidateKind::Relayed)
+        {
+            break;
+        }
+        assert!(l.duration() - start < Duration::from_secs(10), "relay was not selected");
+    }
+
     Ok(())
 }
 

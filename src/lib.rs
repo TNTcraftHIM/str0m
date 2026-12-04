@@ -953,6 +953,21 @@ enum RtcState {
     Closed,
 }
 
+/// The wire addresses and ICE candidate kinds of a consented nomination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsentedSendPath {
+    /// Transport used for the selected pair.
+    pub protocol: net::Protocol,
+    /// Local source address used for transmission.
+    pub source: SocketAddr,
+    /// Remote destination used for transmission.
+    pub destination: SocketAddr,
+    /// Local candidate selected by ICE.
+    pub local_kind: CandidateKind,
+    /// Remote candidate selected by ICE.
+    pub remote_kind: CandidateKind,
+}
+
 struct SendAddr {
     proto: net::Protocol,
     source: SocketAddr,
@@ -1437,6 +1452,22 @@ impl Rtc {
                 self.ice
                     .can_send(self.last_now, send.proto, send.source, send.destination)
             })
+    }
+
+    /// The current send tuple and its nominated ICE candidate kinds. Retained
+    /// send consent alone does not establish a nomination after an ICE restart.
+    pub fn consented_send_path(&self) -> Option<ConsentedSendPath> {
+        if !self.is_alive() {
+            return None;
+        }
+        let send = self.send_addr.as_ref()?;
+        let (local_kind, remote_kind) = self.ice.consented_candidate_kinds(
+            self.last_now, send.proto, send.source, send.destination,
+        )?;
+        Some(ConsentedSendPath {
+            protocol: send.proto, source: send.source, destination: send.destination,
+            local_kind, remote_kind,
+        })
     }
 
     /// Make changes to the Rtc session via SDP.

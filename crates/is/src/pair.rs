@@ -209,6 +209,10 @@ impl CandidatePair {
         &cs[self.local_idx]
     }
 
+    pub fn valid_local_candidate<'a>(&self, candidates: &'a [Candidate]) -> Option<&'a Candidate> {
+        self.valid_idx.map(|index| &candidates[index])
+    }
+
     pub fn remote_candidate<'a>(&self, cs: &'a [Candidate]) -> &'a Candidate {
         &cs[self.remote_idx]
     }

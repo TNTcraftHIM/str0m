@@ -1625,6 +1625,24 @@ impl IceAgent {
         })
     }
 
+    /// Candidates of the current nomination when its exact transport has live
+    /// send consent in this ICE generation. Retained consent is not a nomination.
+    pub fn consented_candidate_kinds(&self, now: Instant, proto: Protocol, source: SocketAddr,
+                                destination: SocketAddr) -> Option<(CandidateKind, CandidateKind)> {
+        let tuple = (proto, source, destination);
+        let pair = self.nominated_pair()?;
+        if self.pair_tuple(pair) != tuple || self.current_consent_tuple()? != tuple
+            || !self.can_send(now, proto, source, destination) {
+            return None;
+        }
+        let local = if self.ice_lite {
+            pair.local_candidate(&self.local_candidates)
+        } else {
+            pair.valid_local_candidate(&self.local_candidates)?
+        };
+        Some((local.kind(), pair.remote_candidate(&self.remote_candidates).kind()))
+    }
+
     fn pair_tuple(&self, pair: &CandidatePair) -> Tuple {
         let local = pair.local_candidate(&self.local_candidates);
         (

@@ -636,6 +636,15 @@ pub(crate) mod test {
             progress(&mut a1, &mut a2);
         }
 
+        use crate::CandidateKind::{Host, PeerReflexive};
+        assert_eq!(
+            a1.consented_candidate_kinds(a1.time, Protocol::Udp, sock("3.3.3.3:1000"), sock("2.2.2.2:1000")),
+            Some((PeerReflexive, Host))
+        );
+        assert_eq!(
+            a2.consented_candidate_kinds(a2.time, Protocol::Udp, sock("2.2.2.2:1000"), sock("4.4.4.4:1000")),
+            Some((Host, PeerReflexive))
+        );
         assert_eq!(
             a1.stats(),
             IceAgentStats {
