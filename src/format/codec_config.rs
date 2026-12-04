@@ -538,7 +538,16 @@ impl CodecConfig {
         remote_dir: Direction,
     ) -> Option<Pt> {
         // If we have no matching parameters locally, we can't accept the remote in any way.
-        let our_params = self.match_params(remote_params)?;
+        let (our_params, _) = self
+            .params
+            .iter()
+            .filter_map(|p| p.sdp_match_score(&remote_params).map(|score| (p, score)))
+            .max_by_key(|(p, score)| {
+                (
+                    remote_params.spec.codec == Codec::Av1 && p.pt() == remote_params.pt(),
+                    *score,
+                )
+            })?;
 
         if remote_dir.sdp_is_receiving() {
             // The remote is talking about its own receive requirements. The PTs are not suggestions.
@@ -590,7 +599,7 @@ impl CodecConfig {
         let pt = self.sdp_match_remote(remote, dir)?;
         self.params
             .iter()
-            .find(|p| p.pt == pt && p.match_score(&remote).is_some())
+            .find(|p| p.pt == pt && p.sdp_match_score(&remote).is_some())
             .copied()
     }
 

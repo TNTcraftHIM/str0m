@@ -403,14 +403,20 @@ impl PayloadParams {
         Some(Self::EXACT_MATCH_SCORE)
     }
 
-    fn match_av1_score(c0: CodecSpec, c1: CodecSpec) -> Option<usize> {
-        // TODO: consider media direction for a proper less or equal matching
-        // The AV1 stream sent by either the offerer or the answerer MUST be
-        // encoded with a profile, level and tier, lesser or equal to the values
-        // of the level-idx, profile and tier declared in the SDP by the receiving
-        // agent.
-        // https://aomediacodec.github.io/av1-rtp-spec/#723-usage-with-the-sdp-offeranswer-model
+    // An SDP match pairs independent receive declarations. An already-encoded
+    // stream still uses match_score, so negotiation never widens forwarding.
+    pub(crate) fn sdp_match_score(&self, peer: &Self) -> Option<usize> {
+        self.match_score(peer).or_else(|| {
+            (self.spec.codec == Codec::Av1
+                && peer.spec.codec == Codec::Av1
+                && self.spec.clock_rate == peer.spec.clock_rate
+                && self.spec.channels == peer.spec.channels
+                && self.spec.format.profile.unwrap_or(0) == peer.spec.format.profile.unwrap_or(0))
+            .then_some(Self::EXACT_MATCH_SCORE - 1)
+        })
+    }
 
+    fn match_av1_score(c0: CodecSpec, c1: CodecSpec) -> Option<usize> {
         // Default values: profile = 0, level-idx = 5, tier = 0
         // https://aomediacodec.github.io/av1-rtp-spec/#72-sdp-parameters
         let c0_profile = c0.format.profile.unwrap_or(0);
@@ -482,6 +488,15 @@ impl PayloadParams {
 
     /// This MID's send and receive formats after matching a remote payload.
     pub(crate) fn negotiated_with(mut self, remote: Self) -> (Self, Self) {
+        if self.spec.codec == Codec::Av1 {
+            // The sender must fit the receiving peer's AV1 format. The local
+            // copy remains our receive declaration, used when answering.
+            let mut tx = self;
+            tx.spec.format.profile = remote.spec.format.profile;
+            tx.spec.format.level_idx = remote.spec.format.level_idx;
+            tx.spec.format.tier = remote.spec.format.tier;
+            return (tx, self);
+        }
         if self.spec.codec != Codec::H264 {
             return (self, self);
         }
@@ -696,10 +711,10 @@ impl PayloadParams {
     ) {
         // A peer can offer several levels of the same H264 profile on distinct
         // PTs. Keep an exact, still-compatible PT before considering remaps.
-        let exact = self.spec.codec == Codec::H264
+        let exact = matches!(self.spec.codec, Codec::H264 | Codec::Av1)
             && remote_pts
                 .iter()
-                .any(|p| p.pt == self.pt && self.match_score(p).is_some());
+                .any(|p| p.pt == self.pt && self.sdp_match_score(p).is_some());
         let Some((first, _)) = remote_pts
             .iter()
             .filter(|p| !exact || p.pt == self.pt)
@@ -711,7 +726,7 @@ impl PayloadParams {
                     || local_is_controlling
                     || !claimed.is_claimed(p.pt)
             })
-            .filter_map(|p| self.match_score(p).map(|s| (p, s)))
+            .filter_map(|p| self.sdp_match_score(p).map(|s| (p, s)))
             .max_by_key(|(_, s)| *s)
         else {
             return;
