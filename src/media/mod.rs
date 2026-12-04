@@ -107,6 +107,8 @@ pub struct Media {
     ///
     /// If this is empty, the m-line is disabled/rejected (port=0 in SDP).
     remote_pts: Vec<Pt>,
+    // Populated by both offer/answer roles. A direct-only Media has no SDP exchange.
+    negotiated: Option<Vec<(PayloadParams, PayloadParams)>>,
 
     /// Set when this m-line has been stopped via
     /// [`SdpApi::stop_media`](crate::change::SdpApi::stop_media) or
@@ -356,7 +358,11 @@ impl Media {
         for ((pt, rid), buf) in &mut self.depayloaders {
             if let Some(r) = buf.pop(now, audio_timeout) {
                 let dep = r.map_err(|e| RtcError::Packet(self.mid, *pt, e))?;
-                let Some(codec) = params.iter().find(|c| c.pt() == *pt) else {
+                let codec = match &self.negotiated {
+                    Some(formats) => formats.iter().map(|(_, rx)| rx).find(|c| c.pt() == *pt),
+                    None => params.iter().find(|c| c.pt() == *pt),
+                };
+                let Some(codec) = codec else {
                     return Ok(None);
                 };
                 // Telephone payloads are audio media even though Codec::is_audio()
@@ -402,6 +408,9 @@ impl Media {
         }
 
         let pt = packet.header.payload_type;
+        if self.has_negotiation() && !self.remote_pts.contains(&pt) {
+            return;
+        }
 
         let key = (pt, rid);
 
@@ -660,16 +669,41 @@ impl Media {
         result.map_err(|e| RtcError::Packet(self.mid, pt, e))
     }
 
-    pub(crate) fn set_remote_pts(&mut self, pts: Vec<Pt>) {
-        // Have we already set PTs?
-        if !self.remote_pts.is_empty() {
-            return;
-        }
+    pub(crate) fn set_negotiated(&mut self, formats: Vec<(PayloadParams, PayloadParams)>) {
+        self.remote_pts = formats.iter().map(|(tx, _)| tx.pt()).collect();
+        self.to_payload
+            .retain(|queued| self.remote_pts.contains(&queued.pt));
+        self.payloaders
+            .retain(|(pt, _), _| self.remote_pts.contains(pt));
+        self.depayloaders
+            .retain(|(pt, _), _| self.remote_pts.contains(pt));
+        self.negotiated = Some(formats);
+    }
 
-        // TODO: We should verify the remote peer doesn't suddenly change the PT
-        // order or removes/adds PTs that weren't there from the start.
-        debug!("Mid ({}) remote PT order is: {:?}", self.mid, pts);
-        self.remote_pts = pts;
+    /// Current sending formats for this SDP media section.
+    pub fn send_payload_params(&self) -> impl Iterator<Item = &PayloadParams> {
+        self.negotiated
+            .iter()
+            .flatten()
+            .filter(|_| !self.stopped && self.dir.is_sending())
+            .map(|(tx, _)| tx)
+    }
+
+    /// Current receiving formats for this SDP media section.
+    pub fn receive_payload_params(&self) -> impl Iterator<Item = &PayloadParams> {
+        self.negotiated
+            .iter()
+            .flatten()
+            .filter(|_| !self.stopped && self.dir.is_receiving())
+            .map(|(_, rx)| rx)
+    }
+
+    pub(crate) fn answer_params(&self) -> impl Iterator<Item = &PayloadParams> {
+        self.negotiated.iter().flatten().map(|(_, rx)| rx)
+    }
+
+    pub(crate) fn has_negotiation(&self) -> bool {
+        self.negotiated.is_some()
     }
 
     pub(crate) fn set_remote_extmap(&mut self, exts: ExtensionMap) {
@@ -701,6 +735,11 @@ impl Media {
     }
 
     pub(crate) fn first_pt_with_rtx(&self, config: &CodecConfig) -> Option<Pt> {
+        if self.has_negotiation() {
+            return self
+                .send_payload_params()
+                .find_map(|p| p.resend().map(|_| p.pt()));
+        }
         config
             .all_for_kind(self.kind, false)
             // Only consider negotiated PTs
@@ -738,6 +777,7 @@ impl Default for Media {
             msid: Msid::random(),
             kind: MediaKind::Video,
             remote_pts: vec![],
+            negotiated: None,
             stopped: false,
             remote_exts: ExtensionMap::empty(),
             remote_created: false,

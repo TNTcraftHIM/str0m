@@ -57,11 +57,7 @@ impl<'a> Writer<'a> {
     pub fn payload_params(&self) -> impl Iterator<Item = &PayloadParams> {
         // This unwrap is OK due to the invariant of self.mid being resolvable
         let media = self.session.media_by_mid(self.mid).unwrap();
-        self.session
-            .codec_config
-            .params()
-            .iter()
-            .filter(|p| media.remote_pts().contains(&p.pt))
+        media.send_payload_params()
     }
 
     /// Match the given parameters to the configured parameters for this [`Media`].
@@ -73,10 +69,18 @@ impl<'a> Writer<'a> {
     /// This call performs matching and if a match is found, returns the _local_ PT
     /// that can be used for sending media.
     pub fn match_params(&self, params: PayloadParams) -> Option<Pt> {
-        self.session
-            .codec_config
-            .match_params(params)
-            .map(|p| p.pt())
+        let media = self.session.media_by_mid(self.mid)?;
+        if !media.has_negotiation() {
+            return self
+                .session
+                .codec_config
+                .match_params(params)
+                .map(|p| p.pt());
+        }
+        self.payload_params()
+            .filter_map(|p| p.match_score(&params).map(|s| (s, p.pt())))
+            .max_by_key(|(s, _)| *s)
+            .map(|(_, pt)| pt)
     }
 
     /// Add on an Rtp Stream Id. This is typically used to separate simulcast layers.
@@ -188,16 +192,21 @@ impl<'a> Writer<'a> {
     ) -> Result<(), RtcError> {
         let _wake = self.readiness.wake();
 
-        if !self.session.codec_config.has_pt(pt) {
-            return Err(RtcError::UnknownPt(pt));
+        let media = self.session.media_by_mid(self.mid).unwrap();
+        if !media.direction().is_sending() {
+            return Err(RtcError::NotSendingDirection(media.direction()));
         }
-        let params = self
-            .session
-            .codec_config
-            .params()
-            .iter()
-            .find(|p| p.pt() == pt)
-            .expect("configured payload type exists");
+        let params = if media.has_negotiation() {
+            media.send_payload_params().find(|p| p.pt() == pt)
+        } else {
+            self.session
+                .codec_config
+                .params()
+                .iter()
+                .find(|p| p.pt() == pt)
+        }
+        .copied()
+        .ok_or(RtcError::UnknownPt(pt))?;
         let is_audio = params.spec().codec.is_audio();
         if self.tele_event.is_some() && !is_audio {
             return Err(RtcError::UnknownPt(pt));
@@ -258,7 +267,7 @@ impl<'a> Writer<'a> {
             &self.session.codec_config,
             &mut self.session.streams,
             self.rid,
-            params,
+            &params,
             wallclock,
             event,
         )?;

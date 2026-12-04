@@ -152,6 +152,28 @@ impl Sdp {
         }
 
         if let Some(mids) = self.bundle_mids() {
+            // A primary H264 wire PT shared by bundled sections must describe
+            // one format, including its negotiated profile, mode and level.
+            let mut bindings = HashMap::new();
+            for media in self
+                .media_lines
+                .iter()
+                .filter(|m| mids.contains(&m.mid()) && m.typ.is_media())
+            {
+                for p in media.rtp_params() {
+                    for wire in [Some(p.pt()), p.resend(), p.red()].into_iter().flatten() {
+                        if let Some(prior) = bindings.insert(wire, p) {
+                            if (prior.spec().codec == Codec::H264 || p.spec().codec == Codec::H264)
+                                && (prior.pt() != p.pt() || !prior.same_bundle_format(&p))
+                            {
+                                return Some(format!(
+                                    "Conflicting H264 binding for bundled PT {wire}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             // For str0m's single BUNDLE transport, expect participating m-lines in
             // media-section order, as libwebrtc generates offers and answers in
             // pc/media_session.cc, omitting rejected sections from the group.

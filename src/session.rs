@@ -581,12 +581,16 @@ impl Session {
         };
 
         // Figure out which payload the PT maps to. Either main or RTX.
-        let maybe_payload = self.codec_config.iter().find(|p| {
+        let matches = |p: &PayloadParams| {
             p.pt() == header.payload_type
                 || p.resend() == Some(header.payload_type)
                 || p.red() == Some(header.payload_type)
-        });
-
+        };
+        let maybe_payload = if media.has_negotiation() {
+            media.receive_payload_params().copied().find(matches)
+        } else {
+            self.codec_config.iter().copied().find(matches)
+        };
         // If we don't find it, bail out.
         let Some(payload) = maybe_payload else {
             return;
@@ -599,7 +603,7 @@ impl Session {
             let midrid = MidRid(mid, Some(rid));
 
             self.streams
-                .map_dynamic_by_rid(header.ssrc, midrid, media, *payload, is_main);
+                .map_dynamic_by_rid(header.ssrc, midrid, media, payload, is_main);
         } else {
             // Case B - the payload type identifies RTX. RED rides the main SSRC, so a RED
             // PT is also "main".
@@ -609,7 +613,7 @@ impl Session {
             let midrid = MidRid(mid, None);
 
             self.streams
-                .map_dynamic_by_pt(header.ssrc, midrid, media, *payload, is_main);
+                .map_dynamic_by_pt(header.ssrc, midrid, media, payload, is_main);
         }
     }
 
@@ -743,6 +747,23 @@ impl Session {
         };
         // A receive stream exists only when MID/SSRC mapping succeeded.
         let (mid, ssrc) = mapped.unwrap();
+
+        // Once the MID is known, a historical RTX binding cannot authorize
+        // repair traffic. Check the actual wire PT before unwrapping RTX.
+        if !ssrc.is_probe()
+            && self
+                .medias
+                .iter()
+                .find(|m| m.mid() == mid)
+                .is_some_and(|m| {
+                    m.has_negotiation()
+                        && !m.receive_payload_params().any(|p| {
+                            p.pt() == pt && (!is_repair || p.resend() == Some(header.payload_type))
+                        })
+                })
+        {
+            return;
+        }
 
         // Register reception in nack registers.
         let receipt_outer =
@@ -907,7 +928,18 @@ impl Session {
             return false;
         };
         let params = main_payload_params(&self.codec_config, header.payload_type);
-        let has_rtx = params.is_some_and(|p| p.resend().is_some());
+        let has_rtx = params.is_some_and(|p| {
+            if media.has_negotiation() {
+                media.receive_payload_params().any(|rx| {
+                    rx.pt() == p.pt()
+                        && rx.resend().is_some()
+                        && (header.payload_type == rx.pt()
+                            || Some(header.payload_type) == rx.resend())
+                })
+            } else {
+                p.resend().is_some()
+            }
+        });
         let repair_rid = header.ext_vals.rid_repair;
         let is_expected_rid = repair_rid.is_some_and(|rid| media.rids_rx().contains(rid));
         // A regular RID identifies primary traffic, which must go through normal stream discovery.
@@ -1253,7 +1285,20 @@ impl Session {
         let twcc_enabled = exts.id_of(Extension::TransportSequenceNumber).is_some();
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
-        let receipt = stream.poll_packet(now, exts, twcc, params, buf)?;
+        let receipt = stream.poll_packet_with(
+            now,
+            exts,
+            twcc,
+            |pt| {
+                let matches = |p: &PayloadParams| p.pt() == pt || p.red() == Some(pt);
+                if media.has_negotiation() {
+                    media.send_payload_params().copied().find(matches)
+                } else {
+                    params.iter().copied().find(matches)
+                }
+            },
+            buf,
+        )?;
 
         let PacketReceipt {
             header,

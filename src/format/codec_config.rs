@@ -550,6 +550,50 @@ impl CodecConfig {
         }
     }
 
+    /// A new m-line may propose a second PT for a supported H264 profile.
+    /// Preserve the existing locked wire mapping and register its new alias.
+    pub(crate) fn bind_h264_pt(&mut self, remote: PayloadParams) {
+        if remote.spec.codec != Codec::H264 {
+            return;
+        }
+        let occupied = |pt| {
+            self.params
+                .iter()
+                .any(|p| p.pt == pt || p.resend == Some(pt) || p.red == Some(pt))
+        };
+        if occupied(remote.pt) {
+            return;
+        }
+        let Some(mut local) = self.match_params(remote).copied().filter(|p| p.locked) else {
+            return;
+        };
+        local.pt = remote.pt;
+        local.resend = remote
+            .resend
+            .filter(|pt| local.resend.is_some() && *pt != remote.pt && !occupied(*pt));
+        local.fb_transport_cc &= remote.fb_transport_cc;
+        self.params.push(local);
+    }
+
+    pub(crate) fn media_payload(
+        &self,
+        remote: PayloadParams,
+        dir: Direction,
+    ) -> Option<PayloadParams> {
+        if remote.spec.codec == Codec::H264 {
+            return self
+                .params
+                .iter()
+                .find(|p| p.pt == remote.pt && p.match_score(&remote).is_some())
+                .copied();
+        }
+        let pt = self.sdp_match_remote(remote, dir)?;
+        self.params
+            .iter()
+            .find(|p| p.pt == pt && p.match_score(&remote).is_some())
+            .copied()
+    }
+
     /// Find a payload parameter using a finder function.
     pub fn find(&self, mut f: impl FnMut(&PayloadParams) -> bool) -> Option<&PayloadParams> {
         self.params.iter().find(move |p| f(p))
@@ -704,10 +748,6 @@ impl CodecConfig {
                 unlocked.remove(&rtx);
             }
         }
-    }
-
-    pub(crate) fn has_pt(&self, pt: Pt) -> bool {
-        self.params.iter().any(|p| p.pt() == pt)
     }
 }
 

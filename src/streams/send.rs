@@ -560,6 +560,7 @@ impl StreamTx {
         (self.ssrc.is_probe() || self.rtx.is_some()) && self.pt_for_padding.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn poll_packet(
         &mut self,
         now: Instant,
@@ -568,9 +569,39 @@ impl StreamTx {
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
     ) -> Option<PacketReceipt> {
+        self.poll_packet_with(
+            now,
+            exts,
+            twcc,
+            |pt| {
+                params
+                    .iter()
+                    .copied()
+                    .find(|p| p.pt() == pt || p.red() == Some(pt))
+            },
+            buf,
+        )
+    }
+
+    pub(crate) fn poll_packet_with(
+        &mut self,
+        now: Instant,
+        exts: &ExtensionMap,
+        twcc: Option<&mut u64>,
+        lookup: impl Fn(Pt) -> Option<PayloadParams>,
+        buf: &mut Vec<u8>,
+    ) -> Option<PacketReceipt> {
         let mid = self.midrid.mid();
         let rid = self.midrid.rid();
         let is_probe = self.ssrc.is_probe();
+        if !is_probe
+            && self
+                .pt_for_padding
+                .is_some_and(|pt| lookup(pt).is_none_or(|p| p.resend().is_none()))
+        {
+            self.pt_for_padding = None;
+            self.padding = 0;
+        }
         if is_probe && twcc.is_none() {
             return None;
         }
@@ -612,10 +643,7 @@ impl StreamTx {
         let pt_main = header_ref.payload_type;
 
         // The pt in next.pkt is the "main" pt, or a RED PT folded onto its primary codec.
-        let Some(param) = params
-            .iter()
-            .find(|p| p.pt() == pt_main || p.red() == Some(pt_main))
-        else {
+        let Some(param) = lookup(pt_main) else {
             // PT does not exist in the connected media.
             warn!("Media is missing PT ({}) used in RTP packet", pt_main);
 
@@ -677,13 +705,8 @@ impl StreamTx {
                 header
             }
             NextPacketKind::Resend(_) | NextPacketKind::Blank(_) => {
-                // * For the Resend case, we will not have accepted/cached the packet unless
-                //   we have a RTX PT (see logic setting next.pkt.nackable above).
-                // * For the Blank case, we will only have produced blank packets if we
-                //   got a "real" PTX RT, either via set_pt_for_padding above, or via
-                //   the on_first_timeout() further down.
-                // Either way, unwrapping this optional _should_ be correct.
-                let pt_rtx = param.resend().expect("PT for resend or blank");
+                // Repair can be withdrawn after the original was cached.
+                let pt_rtx = param.resend()?;
 
                 // Clone header to not change the original (cached) header.
                 let mut header = header_ref.clone();

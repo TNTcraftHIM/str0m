@@ -1,5 +1,6 @@
 //! Strategy that amends the [`Rtc`] via SDP OFFER/ANSWER negotiation.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::slice::Iter;
@@ -54,6 +55,22 @@ impl<'a> SdpApi<'a> {
                 break mid;
             }
         }
+    }
+
+    /// Select preconfigured payloads for a synthetic offer, before SDP serialization.
+    #[cfg(feature = "_internal_test_exports")]
+    #[doc(hidden)]
+    pub fn _test_offer_pts(&mut self, mid: Mid, pts: Vec<Pt>) {
+        let add = self
+            .changes
+            .0
+            .iter_mut()
+            .find_map(|change| match change {
+                Change::AddMedia(add) if add.mid == mid => Some(add),
+                _ => None,
+            })
+            .expect("new m-line");
+        add.pts = pts;
     }
 
     /// Accept an [`SdpOffer`] from the remote peer. If this call returns successfully, the
@@ -188,6 +205,59 @@ impl<'a> SdpApi<'a> {
             return Err(RtcError::ChangesOutOfOrder);
         }
 
+        // Validate H264 against this transaction's actual offer, before any
+        // changes are applied. Configured but unoffered formats are not grants.
+        let mut offered_h264 = HashMap::new();
+        for m in &answer.media_lines {
+            if m.disabled
+                && !answer
+                    .bundle_mids()
+                    .is_some_and(|mids| mids.contains(&m.mid()))
+            {
+                continue;
+            }
+            for p in m
+                .rtp_params()
+                .into_iter()
+                .filter(|p| p.spec.codec == crate::format::Codec::H264)
+            {
+                let offered = pending
+                    .offered_h264
+                    .get(&(m.mid(), p.pt()))
+                    .filter(|o| o.match_score(&p).is_some())
+                    .or_else(|| {
+                        (m.direction() == Direction::RecvOnly)
+                            .then(|| {
+                                pending
+                                    .offered_h264
+                                    .iter()
+                                    .filter(|((mid, _), _)| *mid == m.mid())
+                                    .filter_map(|(_, o)| o.match_score(&p).map(|score| (o, score)))
+                                    .max_by_key(|(_, score)| *score)
+                                    .map(|(o, _)| o)
+                            })
+                            .flatten()
+                    })
+                    .ok_or_else(|| {
+                        RtcError::RemoteSdp(format!("Unmatched H264 PT {} on {}", p.pt(), m.mid()))
+                    })?;
+                if !offered.allows_h264_answer(&p) {
+                    return Err(RtcError::RemoteSdp(format!(
+                        "H264 answer raises symmetric level on {}",
+                        m.mid()
+                    )));
+                }
+                if p.resend().is_some() && p.resend() != offered.resend() {
+                    return Err(RtcError::RemoteSdp(format!(
+                        "Unoffered H264 RTX for PT {} on {}",
+                        p.pt(),
+                        m.mid()
+                    )));
+                }
+                offered_h264.insert((m.mid(), p.pt()), *offered);
+            }
+        }
+
         if self.rtc.ice.ice_lite() && answer.session.ice_lite() {
             return Err(RtcError::RemoteSdp(
                 "Both peers being ICE-Lite not supported".into(),
@@ -224,7 +294,12 @@ impl<'a> SdpApi<'a> {
         let remote_max_message_size = extract_max_message_size(answer.media_lines.iter());
 
         // Modify session with answer
-        apply_answer(&mut self.rtc.session, pending.changes, answer)?;
+        apply_answer(
+            &mut self.rtc.session,
+            pending.changes,
+            answer,
+            &offered_h264,
+        )?;
 
         // Handle potentially new m=application line.
         let client = self.rtc.dtls.is_active().expect("DTLS to be inited");
@@ -518,7 +593,25 @@ impl<'a> SdpApi<'a> {
     /// assert!(changes.apply().is_none());
     /// # }
     /// ```
-    pub fn apply(mut self) -> Option<(SdpOffer, SdpPendingOffer)> {
+    pub fn apply(self) -> Option<(SdpOffer, SdpPendingOffer)> {
+        self.apply_with(|offer| offer)
+    }
+
+    /// Let a synthetic endpoint choose its actual advertised formats before
+    /// capturing the pending-offer transaction, without rewriting it in transit.
+    #[cfg(feature = "_internal_test_exports")]
+    #[doc(hidden)]
+    pub fn _test_apply_offer(
+        self,
+        configure: impl FnOnce(SdpOffer) -> SdpOffer,
+    ) -> Option<(SdpOffer, SdpPendingOffer)> {
+        self.apply_with(configure)
+    }
+
+    fn apply_with(
+        mut self,
+        configure: impl FnOnce(SdpOffer) -> SdpOffer,
+    ) -> Option<(SdpOffer, SdpPendingOffer)> {
         if self.changes.is_empty() {
             return None;
         }
@@ -528,9 +621,21 @@ impl<'a> SdpApi<'a> {
         let requires_negotiation = self.changes.0.iter().any(requires_negotiation);
 
         if requires_negotiation {
-            let offer = create_offer(&mut self.rtc, &self.changes);
+            let offer = configure(create_offer(&mut self.rtc, &self.changes));
+            let offered_h264 = offer
+                .media_lines
+                .iter()
+                .flat_map(|m| {
+                    let mid = m.mid();
+                    m.rtp_params()
+                        .into_iter()
+                        .filter(|p| p.spec.codec == crate::format::Codec::H264)
+                        .map(move |p| ((mid, p.pt()), p))
+                })
+                .collect();
             let pending = SdpPendingOffer {
                 change_id,
+                offered_h264,
                 changes: self.changes,
             };
             debug!("Create offer");
@@ -574,6 +679,7 @@ impl<'a> SdpApi<'a> {
 /// ```
 pub struct SdpPendingOffer {
     change_id: usize,
+    offered_h264: HashMap<(Mid, Pt), PayloadParams>,
     changes: Changes,
 }
 
@@ -803,6 +909,7 @@ fn process_remote_sctp_init(
 }
 
 fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
+    let answering = params.pending.is_none();
     let (media_lines, mids, stream_ids) = {
         let mut v = as_media_lines(session);
 
@@ -844,7 +951,7 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
                     .cloned()
                     .collect();
 
-                m.as_media_line(attrs, &ssrcs, &session.exts, &params)
+                m.as_media_line(attrs, &ssrcs, &session.exts, &params, answering)
             })
             .collect::<Vec<_>>();
 
@@ -917,12 +1024,12 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
 fn apply_offer(session: &mut Session, offer: SdpOffer) -> Result<(), RtcError> {
     offer.assert_consistency()?;
 
-    update_session(session, &offer);
-
     let bundle_mids = offer.bundle_mids();
-    let new_lines = sync_medias(session, &offer, true).map_err(RtcError::RemoteSdp)?;
+    let new_lines = new_media_lines(session, &offer, true).map_err(RtcError::RemoteSdp)?;
+    update_session(session, &offer);
+    update_existing_medias(session, &offer, None);
 
-    add_new_lines(session, &new_lines, true, bundle_mids).map_err(RtcError::RemoteSdp)?;
+    add_new_lines(session, &new_lines, true, bundle_mids, None).map_err(RtcError::RemoteSdp)?;
 
     ensure_stream_tx(session);
 
@@ -933,20 +1040,22 @@ fn apply_answer(
     session: &mut Session,
     pending: Changes,
     answer: SdpAnswer,
+    offered_h264: &HashMap<(Mid, Pt), PayloadParams>,
 ) -> Result<(), RtcError> {
     answer.assert_consistency()?;
 
-    update_session(session, &answer);
-
     let bundle_mids = answer.bundle_mids();
-    let new_lines = sync_medias(session, &answer, false).map_err(RtcError::RemoteSdp)?;
+    let new_lines = new_media_lines(session, &answer, false).map_err(RtcError::RemoteSdp)?;
 
     // The new_lines from the answer must correspond to what we sent in the offer.
     if let Some(err) = pending.ensure_correct_answer(&new_lines) {
         return Err(RtcError::RemoteSdp(err));
     }
 
-    add_new_lines(session, &new_lines, false, bundle_mids).map_err(RtcError::RemoteSdp)?;
+    update_session(session, &answer);
+    update_existing_medias(session, &answer, Some(offered_h264));
+    add_new_lines(session, &new_lines, false, bundle_mids, Some(offered_h264))
+        .map_err(RtcError::RemoteSdp)?;
 
     // Add all pending changes (since we pre-allocated SSRC communicated in the Offer).
     add_pending_changes(session, pending);
@@ -976,11 +1085,7 @@ fn ensure_stream_tx(session: &mut Session) {
 
         // If any payload param has RTX, we need to prepare for RTX. This is because we always
         // communicate a=ssrc lines, which need to be complete with main and RTX SSRC.
-        let has_rtx = session
-            .codec_config
-            .iter()
-            .filter(|p| media.remote_pts().contains(&p.pt))
-            .any(|p| p.resend().is_some());
+        let has_rtx = media.send_payload_params().any(|p| p.resend().is_some());
 
         for rid in rids {
             let midrid = MidRid(media.mid(), rid);
@@ -1055,44 +1160,36 @@ fn add_pending_changes(session: &mut Session, pending: Changes) {
 
 /// Compares m-lines in Sdp with that already in the session.
 ///
-/// * Existing m-lines can apply changes (such as direction change).
+/// * Validate the entire MID layout before changing any existing Media.
 /// * New m-lines are returned to the caller paired with the session
 ///   index they should occupy. The index is normally the next free slot,
 ///   but can be a recycled slot (RFC 8829 §5.2.2) when the remote has
 ///   replaced a previously disabled Media with a new mid.
-fn sync_medias<'a>(
-    session: &mut Session,
+fn new_media_lines<'a>(
+    session: &Session,
     sdp: &'a Sdp,
     is_offer: bool,
 ) -> Result<Vec<(usize, &'a MediaLine)>, String> {
     let mut new_lines = Vec::with_capacity(sdp.media_lines.len());
-    let bundle_mids = sdp.bundle_mids();
+    let mut app = *session.app();
 
     for (idx, m) in sdp.media_lines.iter().enumerate() {
         // First, match existing m-lines.
         match m.typ {
             MediaType::Application => {
-                if let Some((_, index)) = session.app() {
-                    if idx != *index {
+                if let Some((mid, index)) = app {
+                    if idx != index || mid != m.mid() {
                         return index_err(m.mid());
                     }
                     continue;
                 }
+                app = Some((m.mid(), idx));
             }
             MediaType::Audio | MediaType::Video => {
-                if let Some(media) = session.medias.iter_mut().find(|l| l.mid() == m.mid()) {
+                if let Some(media) = session.medias.iter().find(|l| l.mid() == m.mid()) {
                     if idx != media.index() {
                         return index_err(m.mid());
                     }
-
-                    update_media(
-                        media,
-                        m,
-                        &session.codec_config,
-                        &session.exts,
-                        &mut session.streams,
-                        bundle_mids,
-                    );
 
                     continue;
                 }
@@ -1111,9 +1208,6 @@ fn sync_medias<'a>(
                     if !session.medias[pos].disabled() {
                         return index_err(m.mid());
                     }
-                    let retired_mid = session.medias[pos].mid();
-                    session.medias.swap_remove(pos);
-                    session.streams.remove_streams_by_mid(retired_mid);
                 }
             }
             _ => {
@@ -1132,6 +1226,27 @@ fn sync_medias<'a>(
     Ok(new_lines)
 }
 
+fn update_existing_medias(
+    session: &mut Session,
+    sdp: &Sdp,
+    offered_h264: Option<&HashMap<(Mid, Pt), PayloadParams>>,
+) {
+    let bundle_mids = sdp.bundle_mids();
+    for m in sdp.media_lines.iter().filter(|m| m.typ.is_media()) {
+        if let Some(media) = session.medias.iter_mut().find(|l| l.mid() == m.mid()) {
+            update_media(
+                media,
+                m,
+                &mut session.codec_config,
+                &session.exts,
+                &mut session.streams,
+                bundle_mids,
+                offered_h264,
+            );
+        }
+    }
+}
+
 /// Adds new m-lines as found in an offer or answer.
 ///
 /// Each entry in `new_lines` pairs an m-line with the session index it
@@ -1141,11 +1256,16 @@ fn add_new_lines(
     new_lines: &[(usize, &MediaLine)],
     is_offer: bool,
     bundle_mids: Option<&[Mid]>,
+    offered_h264: Option<&HashMap<(Mid, Pt), PayloadParams>>,
 ) -> Result<(), String> {
     for (idx, m) in new_lines {
         let idx = *idx;
 
         if m.typ.is_media() {
+            if let Some(pos) = session.medias.iter().position(|media| media.index() == idx) {
+                let old = session.medias.swap_remove(pos);
+                session.streams.remove_streams_by_mid(old.mid());
+            }
             let mut media = Media::from_remote_media_line(m, idx, is_offer);
 
             // For disabled (rejected) m-lines, don't fire open event
@@ -1168,10 +1288,11 @@ fn add_new_lines(
             update_media(
                 &mut media,
                 m,
-                &session.codec_config,
+                &mut session.codec_config,
                 &session.exts,
                 &mut session.streams,
                 bundle_mids,
+                offered_h264,
             );
 
             session.add_media(media);
@@ -1227,10 +1348,11 @@ fn as_media_lines(session: &Session) -> Vec<&dyn AsSdpMediaLine> {
 fn update_media(
     media: &mut Media,
     m: &MediaLine,
-    config: &CodecConfig,
+    config: &mut CodecConfig,
     exts: &ExtensionMap,
     streams: &mut Streams,
     bundle_mids: Option<&[Mid]>,
+    offered_h264: Option<&HashMap<(Mid, Pt), PayloadParams>>,
 ) {
     // If the m-line has port=0, it could mean:
     // 1. The m-line is rejected (not in BUNDLE group)
@@ -1298,13 +1420,23 @@ fn update_media(
     }
 
     // Narrowing/ordering of of PT
-    let pts: Vec<Pt> = m
-        .rtp_params()
+    let offered = m.rtp_params();
+    for p in &offered {
+        config.bind_h264_pt(*p);
+    }
+    let formats = offered
         .into_iter()
-        .filter_map(|p| config.sdp_match_remote(p, m.direction()))
+        .filter_map(|p| {
+            let mut local = config.media_payload(p, m.direction())?;
+            if let Some(offered) = offered_h264.and_then(|offers| offers.get(&(m.mid(), p.pt()))) {
+                local.spec.format = offered.spec.format;
+                local.resend = local.resend.filter(|pt| Some(*pt) == offered.resend());
+            }
+            Some(local.negotiated_with(p))
+        })
         .collect();
     let already_negotiated = !media.remote_pts().is_empty();
-    media.set_remote_pts(pts);
+    media.set_negotiated(formats);
 
     let mut remote_extmap = ExtensionMap::empty();
     for (id, ext) in m.extmaps().into_iter() {
@@ -1405,6 +1537,7 @@ trait AsSdpMediaLine {
         ssrcs_tx: &[(Ssrc, Option<Ssrc>)],
         exts: &ExtensionMap,
         params: &[PayloadParams],
+        answering: bool,
     ) -> MediaLine;
 }
 
@@ -1427,6 +1560,7 @@ impl AsSdpMediaLine for (Mid, usize) {
         _ssrcs_tx: &[(Ssrc, Option<Ssrc>)],
         _exts: &ExtensionMap,
         _params: &[PayloadParams],
+        _answering: bool,
     ) -> MediaLine {
         attrs.push(MediaAttribute::Mid(self.0));
         attrs.push(MediaAttribute::SctpPort(5000));
@@ -1461,10 +1595,11 @@ impl AsSdpMediaLine for Media {
         ssrcs_tx: &[(Ssrc, Option<Ssrc>)],
         exts: &ExtensionMap,
         params: &[PayloadParams],
+        answering: bool,
     ) -> MediaLine {
         if self.app_tmp {
             let app = (self.mid(), self.index());
-            return app.as_media_line(attrs, ssrcs_tx, exts, params);
+            return app.as_media_line(attrs, ssrcs_tx, exts, params, answering);
         }
 
         attrs.push(MediaAttribute::Mid(self.mid()));
@@ -1491,7 +1626,14 @@ impl AsSdpMediaLine for Media {
         let mut pts = vec![];
 
         for p in effective_params {
-            let p = *p;
+            let p = if answering {
+                let Some(agreed) = self.answer_params().find(|agreed| agreed.pt() == p.pt()) else {
+                    continue;
+                };
+                *agreed
+            } else {
+                *p
+            };
             p.as_media_attrs(&mut attrs);
 
             // The pts that will be advertised in the SDP. A negotiated RED goes before its
@@ -1818,7 +1960,9 @@ impl Change {
             AddMedia(v) => {
                 // TODO can we avoid all this cloning?
                 let mut add = v.clone();
-                add.pts = config.all_for_kind(v.kind, true).map(|p| p.pt()).collect();
+                if add.pts.is_empty() {
+                    add.pts = config.all_for_kind(v.kind, true).map(|p| p.pt()).collect();
+                }
                 add.exts = exts.cloned_with_type(v.kind.is_audio());
                 add.index = index;
 

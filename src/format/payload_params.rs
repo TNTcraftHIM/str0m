@@ -453,6 +453,59 @@ impl PayloadParams {
         }
     }
 
+    fn h264_level(&self) -> crate::packet::H264ProfileLevel {
+        self.spec
+            .format
+            .profile_level_id
+            .and_then(|p| H264ProfileLevel::try_from(p).ok())
+            .unwrap_or(H264ProfileLevel::FALLBACK)
+    }
+
+    pub(crate) fn allows_h264_answer(&self, answer: &Self) -> bool {
+        self.spec.format.level_asymmetry_allowed == Some(true)
+            && answer.spec.format.level_asymmetry_allowed == Some(true)
+            || answer.h264_level().level() <= self.h264_level().level()
+    }
+
+    pub(crate) fn same_bundle_format(&self, other: &Self) -> bool {
+        if self.spec == other.spec {
+            return true;
+        }
+        if self.spec.codec != Codec::H264 || other.spec.codec != Codec::H264 {
+            return false;
+        }
+        self.match_score(other).is_some()
+            && self.h264_level().level() == other.h264_level().level()
+            && self.spec.format.level_asymmetry_allowed.unwrap_or(false)
+                == other.spec.format.level_asymmetry_allowed.unwrap_or(false)
+    }
+
+    /// This MID's send and receive formats after matching a remote payload.
+    pub(crate) fn negotiated_with(mut self, remote: Self) -> (Self, Self) {
+        if self.spec.codec != Codec::H264 {
+            return (self, self);
+        }
+        self.resend = self.resend.filter(|pt| Some(*pt) == remote.resend);
+        let local = self.spec.format;
+        let peer = remote.spec.format;
+        let mut tx = self;
+        let mut rx = self;
+        tx.spec.format.level_asymmetry_allowed = peer.level_asymmetry_allowed;
+        if local.level_asymmetry_allowed == Some(true) && peer.level_asymmetry_allowed == Some(true)
+        {
+            tx.spec.format.profile_level_id = peer.profile_level_id;
+        } else {
+            let common = if remote.h264_level().level() < self.h264_level().level() {
+                peer.profile_level_id
+            } else {
+                local.profile_level_id
+            };
+            rx.spec.format.profile_level_id = common;
+            tx.spec.format.profile_level_id = common;
+        }
+        (tx, rx)
+    }
+
     pub(crate) fn match_h264_score(c0: CodecSpec, c1: CodecSpec) -> Option<usize> {
         // Default packetization mode is 0. https://www.rfc-editor.org/rfc/rfc6184#section-6.2
         let c0_packetization_mode = c0.format.packetization_mode.unwrap_or(0);
@@ -482,10 +535,7 @@ impl PayloadParams {
         // parameter, so a level mismatch in either direction is allowed and
         // only penalizes the match score rather than rejecting the payload.
         //
-        // NOTE: this only affects *matching*. Unlike H.265/H.266, `update_param`
-        // does not narrow the answered H.264 level to `min(local, remote)`, so
-        // when `level-asymmetry-allowed` is absent we may answer with a level
-        // higher than the offer. See the note in `update_param`.
+        // Each Media computes the effective levels separately after PT binding.
         let level_difference: usize = c0_profile_level
             .level()
             .ordinal()
@@ -644,8 +694,15 @@ impl PayloadParams {
         local_is_controlling: bool,
         unlocked: &mut HashSet<Pt>,
     ) {
+        // A peer can offer several levels of the same H264 profile on distinct
+        // PTs. Keep an exact, still-compatible PT before considering remaps.
+        let exact = self.spec.codec == Codec::H264
+            && remote_pts
+                .iter()
+                .any(|p| p.pt == self.pt && self.match_score(p).is_some());
         let Some((first, _)) = remote_pts
             .iter()
+            .filter(|p| !exact || p.pt == self.pt)
             // One unrestricted AMR-WB payload can match several local mode sets.
             // Leave the other alternatives unlocked once its PT has been claimed.
             .filter(|p| {
@@ -743,13 +800,6 @@ impl PayloadParams {
                 self.spec.format.sprop_max_don_diff = first.spec.format.sprop_max_don_diff;
             }
         }
-
-        // KNOWN LIMITATION: H.264 has no equivalent level-narrowing pass here.
-        // `match_h264_score` treats the level as negotiable, but we keep our
-        // locally configured `profile-level-id` in the answer instead of
-        // narrowing it to `min(local, remote)`. Per RFC 6184 §8.2.2, when
-        // `level-asymmetry-allowed` is not set the answer should use the lower
-        // level.
 
         // RFC 4867 §8.3.1: an answer repeats the offer's octet-align and channels,
         // and a mode-set from either side applies to both directions.
