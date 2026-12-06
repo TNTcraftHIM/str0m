@@ -501,7 +501,7 @@ where
         sep_end_by1(attempt(key_val()), attempt((spaces(false), token(';')))),
         spaces(false),
     )
-        .map(|(pairs, _)| FormatParam::parse_pairs(pairs));
+        .map(|(pairs, _)| FormatParam::parse_sdp_pairs(pairs));
 
     // a=fmtp:111 minptime=10; useinbandfec=1
     // a=fmtp:111 minptime=10;useinbandfec=1
@@ -547,9 +547,17 @@ where
     });
 
     let fmtp_unknown = attribute_line("fmtp", (pt(), optional(token(' ')), optional(any_value())))
-        .map(|(pt, _, _)| MediaAttribute::Fmtp {
-            pt,
-            values: vec![FormatParam::Unknown],
+        .map(|(pt, _, raw)| {
+            let fields = raw.as_deref().unwrap_or_default().split(';').filter_map(|field| {
+                let key = field.split_once('=').map_or(field, |(key, _)| key).trim();
+                ["profile-id", "tier-flag", "level-id"].into_iter()
+                    .find(|name| key.eq_ignore_ascii_case(name))
+                    .map(|name| FormatParam::SdpProfileTierLevel(name, None))
+                    .or_else(|| ["profile-space", "tx-mode", "sprop-max-don-diff"].into_iter()
+                        .find(|name| key.eq_ignore_ascii_case(name)).map(FormatParam::H265UnsupportedMode))
+            }).collect::<Vec<_>>();
+            let values = if fields.is_empty() { vec![FormatParam::Unknown] } else { fields };
+            MediaAttribute::Fmtp { pt, values }
         });
 
     let fmtp = choice((
@@ -1634,6 +1642,33 @@ mod test {
             "a=rtpmap:103 rtx/90000\r\n",
             "a=fmtp:103 apt=102\r\n",
         );
+
+        for (fmtp, expected) in [
+            ("", Some(93)),
+            ("a=fmtp:102 level-id=120\r\n", Some(120)),
+            ("a=fmtp:102 level-id=120;tx-mode=SRST\r\n", Some(120)),
+            ("a=fmtp:102 level-id=\r\n", None),
+            ("a=fmtp:102 profile-id\r\n", None),
+            ("a=fmtp:102 tx-mode=MRST\r\n", None),
+        ] {
+            let altered = sdp.replace(
+                "m=video 9 UDP/TLS/RTP/SAVPF 102 103\r\n",
+                "m=video 9 UDP/TLS/RTP/SAVPF 102 103 108\r\n",
+            ).replace(
+                "a=fmtp:102 profile-id=1;tier-flag=0;level-id=93;sprop-max-don-diff=32\r\n",
+                &format!("a=rtpmap:108 H264/90000\r\na=fmtp:108 profile-level-id=42e01f;packetization-mode=1\r\n{fmtp}"),
+            );
+            let (parsed, _) = sdp_parser().parse(&*altered).expect("offer parses");
+            let encoded = parsed.to_string();
+            let (reparsed, _) = sdp_parser().parse(&*encoded).expect("serialized offer parses");
+            for sdp in [parsed, reparsed] {
+                let params = sdp.media_lines[0].rtp_params();
+                let level = params.iter().find(|p| p.spec().codec == crate::format::Codec::H265)
+                    .and_then(|p| p.spec().format.h265_profile_tier_level).map(|ptl| ptl.level_id());
+                assert_eq!(level, expected, "{fmtp}");
+                assert!(params.iter().any(|p| p.spec().codec == crate::format::Codec::H264));
+            }
+        }
 
         let (sdp, _remaining) = sdp_parser().parse(sdp).expect("SDP should parse");
 

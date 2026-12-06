@@ -1120,6 +1120,11 @@ pub enum FormatParam {
     /// H.265/HEVC profile, tier, and level.
     H265ProfileTierLevel(crate::packet::H265ProfileTierLevel),
 
+    /// Profile, tier or level as received, before the RTP mapping identifies the codec.
+    SdpProfileTierLevel(&'static str, Option<u32>),
+    /// A HEVC SDP mode outside the supported single-stream transport.
+    H265UnsupportedMode(&'static str),
+
     /// H.266/VVC profile, tier, and level.
     H266ProfileTierLevel(crate::packet::H266ProfileTierLevel),
 
@@ -1166,6 +1171,23 @@ fn parse_amr_wb_mode_set(value: &str) -> Option<u16> {
 }
 
 impl FormatParam {
+    pub(crate) fn parse_sdp_pairs(pairs: Vec<(String, String)>) -> Vec<Self> {
+        let fields: Vec<_> = pairs.iter().filter_map(|(key, value)| {
+            match key.to_ascii_lowercase().as_str() {
+                "profile-id" => Some(Self::SdpProfileTierLevel("profile-id", value.parse().ok())),
+                "tier-flag" => Some(Self::SdpProfileTierLevel("tier-flag", value.parse().ok())),
+                "level-id" => Some(Self::SdpProfileTierLevel("level-id", value.parse().ok())),
+                "profile-space" if value != "0" => Some(Self::H265UnsupportedMode("profile-space")),
+                "tx-mode" if !value.eq_ignore_ascii_case("SRST") => Some(Self::H265UnsupportedMode("tx-mode")),
+                "sprop-max-don-diff" if !value.parse::<u16>().is_ok_and(|value| value <= 32767) => Some(Self::H265UnsupportedMode("sprop-max-don-diff")),
+                _ => None,
+            }
+        }).collect();
+        let mut params = Self::parse_pairs(pairs);
+        params.extend(fields);
+        params
+    }
+
     pub(crate) fn parse_telephone_events(value: &str) -> Self {
         value
             .strip_prefix("0-")
@@ -1262,6 +1284,9 @@ impl fmt::Display for FormatParam {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use FormatParam::*;
         match self {
+            SdpProfileTierLevel(key, Some(value)) => write!(f, "{key}={value}"),
+            SdpProfileTierLevel(key, None) => write!(f, "{key}=invalid"),
+            H265UnsupportedMode(key) => write!(f, "{key}=unsupported"),
             MinPTime(v) => write!(f, "minptime={v}"),
             UseInbandFec(v) => write!(f, "useinbandfec={}", i32::from(*v)),
             UseDtx(v) => write!(f, "usedtx={}", i32::from(*v)),
@@ -1699,13 +1724,19 @@ impl fmt::Display for MediaAttribute {
             }
             RtcpFb { pt, value } => write!(f, "a=rtcp-fb:{pt} {value}\r\n")?,
             Fmtp { pt, values } => {
-                if values.is_empty() {
+                let raw_ptl = values.iter().any(|v| matches!(v, FormatParam::SdpProfileTierLevel(_, _)));
+                let mut values = values.iter().filter(|v| {
+                    !matches!(v, FormatParam::Unknown)
+                        && !(raw_ptl && matches!(v, FormatParam::H265ProfileTierLevel(_) |
+                            FormatParam::H266ProfileTierLevel(_) | FormatParam::ProfileId(_)))
+                }).peekable();
+                if values.peek().is_none() {
                     // Skip empty fmtp lines - they're invalid SDP
                     return Ok(());
                 }
                 write!(f, "a=fmtp:{pt} ")?;
-                for (idx, v) in values.iter().enumerate() {
-                    if idx + 1 < values.len() {
+                while let Some(v) = values.next() {
+                    if values.peek().is_some() {
                         write!(f, "{v};")?;
                     } else {
                         write!(f, "{v}\r\n")?;
@@ -3686,11 +3717,12 @@ f78dde68-7055-4e20-bb37-433803dd1ed1\r\n\
                 .find(|p| p.spec.codec == Codec::H265)
                 .expect("should have H.265");
 
-            // Should NOT have full PTL
-            assert!(h265.spec.format.h265_profile_tier_level.is_none());
-
-            // Should have profile_id field instead
-            assert_eq!(h265.spec.format.profile_id, Some(1));
+            // A profile-only offer uses the RFC 7798 tier and level defaults.
+            assert_eq!(
+                h265.spec.format.h265_profile_tier_level,
+                H265ProfileTierLevel::new(1, 0, 93),
+            );
+            assert_eq!(h265.spec.format.profile_id, None);
         }
 
         /// Test H.265 different level values in valid range.

@@ -150,8 +150,26 @@ impl FormatParams {
             }
             params.telephone_event_max = Some(max);
         } else {
+            let mut ptl = [None; 3];
             for line in lines {
                 for param in line {
+                    if codec == Codec::H265 && matches!(param, FormatParam::H265UnsupportedMode(_)) {
+                        return None;
+                    }
+                    if let FormatParam::SdpProfileTierLevel(name, value) = *param {
+                        if codec == Codec::H265 {
+                            let index = match name {
+                                "profile-id" => 0,
+                                "tier-flag" => 1,
+                                "level-id" => 2,
+                                _ => continue,
+                            };
+                            if ptl[index].replace(u8::try_from(value?).ok()?).is_some() {
+                                return None;
+                            }
+                        }
+                        continue;
+                    }
                     // Decline AMR-WB payload types that need features str0m lacks.
                     if codec == Codec::AmrWb && *param == FormatParam::AmrWbUnsupported {
                         return None;
@@ -160,6 +178,17 @@ impl FormatParams {
                         params.set_param(param);
                     }
                 }
+            }
+            if codec == Codec::H265 {
+                let resolved = if ptl.iter().all(Option::is_none) {
+                    params.h265_profile_tier_level.unwrap_or(crate::packet::H265ProfileTierLevel::FALLBACK)
+                } else {
+                    crate::packet::H265ProfileTierLevel::new(
+                        ptl[0].unwrap_or(1), ptl[1].unwrap_or(0), ptl[2].unwrap_or(93),
+                    )?
+                };
+                params.h265_profile_tier_level = Some(resolved);
+                params.profile_id = None;
             }
         }
         Some(params)
@@ -222,7 +251,7 @@ impl FormatParams {
             AmrWbUnsupported => {}
             Apt(_) => {}
             Red(_) => {}
-            Unknown => {}
+            SdpProfileTierLevel(_, _) | H265UnsupportedMode(_) | Unknown => {}
         }
     }
 
@@ -402,6 +431,21 @@ mod test {
         let parsed = FormatParams::parse_line(&fmtp_str);
         assert_eq!(parsed.h266_profile_tier_level, Some(ptl));
         assert_eq!(parsed.sprop_max_don_diff, Some(32));
+    }
+
+    #[test]
+    fn h265_sdp_defaults_only_missing_ptl_parameters() {
+        let parse = |fields: &[(&str, &str)]| {
+            let fields = FormatParam::parse_sdp_pairs(fields.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+            FormatParams::from_sdp_fmtp(Codec::H265, [&fields[..]].into_iter()).and_then(|f| f.h265_profile_tier_level)
+        };
+        assert_eq!(parse(&[]).unwrap().level_id(), 93);
+        assert_eq!(parse(&[("level-id", "120")]).unwrap().level_id(), 120);
+        assert_eq!(parse(&[("profile-id", "1"), ("tier-flag", "0")]).unwrap().level_id(), 93);
+        assert!(parse(&[("level-id", "bad")]).is_none());
+        assert!(parse(&[("profile-id", "bad")]).is_none());
+        assert!(parse(&[("tier-flag", "bad")]).is_none());
+        assert!(parse(&[("level-id", "94")]).is_none());
     }
 
     #[test]
