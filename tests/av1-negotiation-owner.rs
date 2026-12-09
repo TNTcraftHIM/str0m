@@ -5,20 +5,26 @@ use str0m::format::{Codec, FormatParams, PayloadParams};
 use str0m::media::{Direction, Frequency, MediaKind, Mid};
 
 fn endpoint(local_pt: u8, level: Option<u8>, tier: Option<u8>) -> Rtc {
+    endpoint_with_variants(&[(local_pt, level, tier)])
+}
+
+fn endpoint_with_variants(formats: &[(u8, Option<u8>, Option<u8>)]) -> Rtc {
     let mut config = Rtc::builder().clear_codecs();
-    config.codec_config().add_config(
-        local_pt.into(),
-        None,
-        Codec::Av1,
-        Frequency::NINETY_KHZ,
-        None,
-        FormatParams {
-            profile: Some(0),
-            level_idx: level,
-            tier,
-            ..Default::default()
-        },
-    );
+    for &(pt, level, tier) in formats {
+        config.codec_config().add_config(
+            pt.into(),
+            Some((pt + 1).into()),
+            Codec::Av1,
+            Frequency::NINETY_KHZ,
+            None,
+            FormatParams {
+                profile: Some(0),
+                level_idx: level,
+                tier,
+                ..Default::default()
+            },
+        );
+    }
     config.build(Instant::now())
 }
 
@@ -65,4 +71,64 @@ fn av1_remote_receive_limits_on_an_active_mid() {
                 .contains("profile=0;level-idx=9;tier=1")
         );
     }
+}
+
+#[test]
+fn av1_answer_keeps_each_offered_format_on_its_payload_type() {
+    let high = (45, Some(31), Some(1));
+    let standard = (47, Some(5), Some(0));
+    for (unselected, selected) in [(high, standard), (standard, high)] {
+        let mut sender = endpoint_with_variants(&[unselected, selected]);
+        let mut receiver = endpoint_with_variants(&[selected]);
+        let mut changes = sender.sdp_api();
+        let mid = changes.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, pending) = changes.apply().unwrap();
+        let answer = receiver.sdp_api().accept_offer(offer).unwrap();
+        let (pt, level, tier) = selected;
+        let format = (pt, level.unwrap(), tier.unwrap());
+        assert_eq!(
+            answer.media_lines[0]
+                .rtp_params()
+                .iter()
+                .map(limits)
+                .collect::<Vec<_>>(),
+            [format]
+        );
+        sender.sdp_api().accept_answer(pending, answer).unwrap();
+        assert_eq!(view(&sender, mid), (vec![format], vec![]));
+
+        let mut changes = sender.sdp_api();
+        let next_mid = changes.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, _) = changes.apply().unwrap();
+        for line in &offer.media_lines {
+            let params = line.rtp_params();
+            assert!(
+                params
+                    .iter()
+                    .any(|p| limits(p) == format && p.resend() == Some((pt + 1).into()))
+            );
+            if line.mid() == next_mid {
+                let (pt, level, tier) = unselected;
+                assert!(params.iter().any(|p| {
+                    limits(p) == (pt, level.unwrap(), tier.unwrap())
+                        && p.resend() == Some((pt + 1).into())
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn av1_unfamiliar_payload_type_uses_the_matching_format() {
+    let mut receiver = endpoint(35, Some(5), Some(0));
+    let mut sender = endpoint_with_variants(&[(45, Some(31), Some(1)), (47, Some(5), Some(0))]);
+    let mut changes = receiver.sdp_api();
+    let mid = changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let (offer, pending) = changes.apply().unwrap();
+    let answer = sender.sdp_api().accept_offer(offer).unwrap();
+    let params = answer.media_lines[0].rtp_params();
+    assert_eq!(params.iter().map(limits).collect::<Vec<_>>(), [(35, 5, 0)]);
+    assert_eq!(params[0].resend(), Some(36.into()));
+    receiver.sdp_api().accept_answer(pending, answer).unwrap();
+    assert_eq!(view(&receiver, mid), (vec![], vec![(35, 5, 0)]));
 }

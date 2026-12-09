@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 
 use crate::packet::H266ProfileTierLevel;
@@ -693,7 +693,33 @@ impl CodecConfig {
         // and we are not allowed to change it in the ANSWER.
         let local_is_controlling = !remote_dir.sdp_is_receiving();
 
+        // Reserve a remote AV1 PT for its matching local PT or format before
+        // allowing another variant of the same profile to claim it.
+        let av1_owners: HashMap<_, _> = remote_params
+            .iter()
+            .filter(|remote| remote.spec.codec == Codec::Av1)
+            .filter_map(|remote| {
+                let local = self
+                    .params
+                    .iter()
+                    .find(|p| p.pt() == remote.pt() && p.sdp_match_score(remote).is_some())
+                    .or_else(|| self.params.iter().find(|p| p.match_score(remote).is_some()))?;
+                Some((remote.pt(), local.pt()))
+            })
+            .collect();
+
         for p in self.params.iter_mut() {
+            let av1_params;
+            let remote_params = if p.spec.codec == Codec::Av1 {
+                av1_params = remote_params
+                    .iter()
+                    .filter(|remote| av1_owners.get(&remote.pt()).is_none_or(|pt| *pt == p.pt()))
+                    .copied()
+                    .collect::<Vec<_>>();
+                av1_params.as_slice()
+            } else {
+                remote_params
+            };
             p.update_param(
                 remote_params,
                 &mut claimed,
