@@ -285,7 +285,9 @@ impl Rtcp {
         }
 
         // SenderReport/ReceiveReport first for SRTCP.
-        feedback.make_contiguous().sort_by_key(Self::order_no);
+        feedback
+            .make_contiguous()
+            .sort_by_key(|fb| (fb.order_no(), fb.is_empty()));
 
         'outer: loop {
             // If we reach last element, there is no more packing to do.
@@ -330,8 +332,13 @@ impl Rtcp {
             }
         }
 
-        // Prune empty.
-        feedback.retain(|f| !f.is_empty());
+        // An empty leading RR is the compound report header when no source has media.
+        let mut first = true;
+        feedback.retain(|f| {
+            let keep = !f.is_empty() || (first && matches!(f, Rtcp::ReceiverReport(_)));
+            first = false;
+            keep
+        });
     }
 
     fn order_no(&self) -> u8 {

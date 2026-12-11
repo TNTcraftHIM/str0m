@@ -19,7 +19,7 @@ use crate::rtp_::MidRid;
 use crate::rtp_::{Bitrate, Descriptions, Extension, ExtensionMap, ExtensionValues, Frequency};
 use crate::rtp_::{MAX_BLANK_PADDING_PAYLOAD_SIZE, Sdes, SdesType};
 use crate::rtp_::{MediaTime, Mid, NackEntry, ReportList, Rtcp, RtpHeader};
-use crate::rtp_::{Pt, Rid, RtcpFb, SenderInfo, SenderReport, Ssrc};
+use crate::rtp_::{Pt, ReceiverReport, Rid, RtcpFb, SenderInfo, SenderReport, Ssrc};
 use crate::rtp_::{SRTP_BLOCK_SIZE, SeqNo};
 use crate::session::PacketReceipt;
 use crate::stats::StatsSnapshot;
@@ -1120,11 +1120,25 @@ impl StreamTx {
         now >= self.sender_report_at(intervals)
     }
 
-    pub(crate) fn create_sr_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
-        let sr = self.create_sender_report(now);
-
-        trace!("Created feedback SR: {:?}", sr);
-        feedback.push_back(Rtcp::SenderReport(sr));
+    pub(crate) fn create_report_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
+        let report = match self.current_rtp_time(now) {
+            Some(rtp_time) => Rtcp::SenderReport(SenderReport {
+                sender_info: SenderInfo {
+                    ssrc: self.ssrc,
+                    ntp_time: now.to_system_time(),
+                    rtp_time,
+                    sender_packet_count: self.stats.packets as u32,
+                    sender_octet_count: self.stats.bytes as u32,
+                },
+                reports: ReportList::new(),
+            }),
+            None => Rtcp::ReceiverReport(ReceiverReport {
+                sender_ssrc: self.ssrc,
+                reports: ReportList::new(),
+            }),
+        };
+        trace!("Created feedback report: {:?}", report);
+        feedback.push_back(report);
 
         if let Some(ds) = self.create_sdes() {
             feedback.push_back(Rtcp::SourceDescription(ds));
@@ -1132,13 +1146,6 @@ impl StreamTx {
 
         // Update timestamp to move time when next is created.
         self.last_sender_report = now;
-    }
-
-    fn create_sender_report(&self, now: Instant) -> SenderReport {
-        SenderReport {
-            sender_info: self.sender_info(now),
-            reports: ReportList::new(),
-        }
     }
 
     fn create_sdes(&self) -> Option<Descriptions> {
@@ -1156,18 +1163,6 @@ impl StreamTx {
         d.reports.push(s);
 
         Some(d)
-    }
-
-    fn sender_info(&self, now: Instant) -> SenderInfo {
-        let rtp_time = self.current_rtp_time(now).unwrap_or(MediaTime::ZERO);
-
-        SenderInfo {
-            ssrc: self.ssrc,
-            ntp_time: now.to_system_time(),
-            rtp_time,
-            sender_packet_count: self.stats.packets as u32,
-            sender_octet_count: self.stats.bytes as u32,
-        }
     }
 
     fn current_rtp_time(&self, now: Instant) -> Option<MediaTime> {
