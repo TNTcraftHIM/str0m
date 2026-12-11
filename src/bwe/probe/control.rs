@@ -149,8 +149,11 @@ impl ProbeControl {
     }
 
     pub fn set_desired_bitrate(&mut self, v: Bitrate) {
-        // Don't accept Bitrate::ZERO as first ever value.
-        if self.desired_bitrate.is_none() && v.is_zero() {
+        if v.is_zero() {
+            self.pending.clear();
+            self.desired_bitrate = None;
+            self.prev_desired = None;
+            self.last_probe = None;
             return;
         }
         self.desired_bitrate = Some(v);
@@ -249,7 +252,7 @@ impl ProbeControl {
             || self.maybe_exponential(now, desired, estimate)
             || self.maybe_allocation(now, desired, prev_desired, estimate)
             || self.maybe_large_drop(now, desired, estimate)
-            || self.maybe_periodic_alr(now, desired)
+            || self.maybe_periodic_alr(now, desired, estimate)
             || self.maybe_stagnant(now, desired, estimate);
 
         self.update_estimate_change(now, estimate);
@@ -341,8 +344,8 @@ impl ProbeControl {
         prev_desired: Option<Bitrate>,
         estimate: Bitrate,
     ) -> bool {
-        // Don't interfere with initial probing phase.
-        if self.is_during_initial(now) {
+        // Let the current discovery probe settle.
+        if self.is_waiting_for_probe_result(now) {
             return false;
         }
 
@@ -379,9 +382,9 @@ impl ProbeControl {
         true
     }
 
-    fn maybe_periodic_alr(&mut self, now: Instant, desired: Bitrate) -> bool {
-        // Don't interfere with initial probing phase.
-        if self.is_during_initial(now) {
+    fn maybe_periodic_alr(&mut self, now: Instant, desired: Bitrate, estimate: Bitrate) -> bool {
+        // Let the current discovery probe settle.
+        if self.is_waiting_for_probe_result(now) {
             return false;
         }
 
@@ -395,10 +398,8 @@ impl ProbeControl {
             return false;
         }
 
-        // Periodic ALR probe at 2× desired (capped by queue_probe to 2× desired anyway).
-        // Using desired rather than estimate allows discovering higher capacity when
-        // the app wants more bandwidth than currently estimated.
-        let target = desired * self.config.further_exponential_probe_scale;
+        // Discover capacity from the current estimate, subject to the allocation cap.
+        let target = estimate * self.config.further_exponential_probe_scale;
         self.queue_probe(target, ProbeKind::PeriodicAlr, desired, now);
         true
     }
@@ -449,8 +450,8 @@ impl ProbeControl {
     /// - Uses a conservative 15-second wait to avoid probing at convergence
     /// - Rate-limited to once per 30 seconds to prevent oscillation
     fn maybe_stagnant(&mut self, now: Instant, desired: Bitrate, estimate: Bitrate) -> bool {
-        // Don't interfere with initial probing phase.
-        if self.is_during_initial(now) {
+        // Let the current discovery probe settle.
+        if self.is_waiting_for_probe_result(now) {
             return false;
         }
 
@@ -488,8 +489,8 @@ impl ProbeControl {
     }
 
     fn maybe_large_drop(&mut self, now: Instant, desired: Bitrate, estimate: Bitrate) -> bool {
-        // Don't interfere with initial probing phase.
-        if self.is_during_initial(now) {
+        // Let the current discovery probe settle.
+        if self.is_waiting_for_probe_result(now) {
             return false;
         }
 
@@ -619,12 +620,12 @@ impl ProbeControl {
             .unwrap_or(false)
     }
 
-    fn is_during_initial(&self, now: Instant) -> bool {
-        let is_initial = matches!(
+    fn is_waiting_for_probe_result(&self, now: Instant) -> bool {
+        let waiting = matches!(
             self.last_probe.map(|p| p.kind),
-            Some(ProbeKind::Initial) | Some(ProbeKind::Exponential)
+            Some(ProbeKind::Initial | ProbeKind::Exponential | ProbeKind::Allocation { .. })
         );
-        is_initial && self.time_since_last_probe(now) <= MAX_WAITING_TIME_FOR_PROBING_RESULT
+        waiting && self.time_since_last_probe(now) <= MAX_WAITING_TIME_FOR_PROBING_RESULT
     }
 
     fn last_when(&self) -> Option<Instant> {
@@ -835,6 +836,26 @@ mod test {
         assert!(p1.is_none(), "Should not create probes with zero desired");
     }
 
+    #[test]
+    fn idle_demand_retires_queued_startup_probe() {
+        let mut pc = ProbeControl::new();
+        pc.enable(true);
+        let now = Instant::now();
+        pc.set_desired_bitrate(Bitrate::MAX);
+        pc.set_estimated_bitrate(Bitrate::mbps(8), BandwidthLimitedCause::DelayBasedLimited);
+        assert_eq!(
+            pc.handle_timeout(now).unwrap().target_bitrate(),
+            Bitrate::mbps(24)
+        );
+        pc.set_desired_bitrate(Bitrate::ZERO);
+        assert!(pc.handle_timeout(now).is_none());
+        pc.set_desired_bitrate(Bitrate::MAX);
+        assert_eq!(
+            pc.handle_timeout(now).unwrap().target_bitrate(),
+            Bitrate::mbps(24)
+        );
+    }
+
     fn allocation_probe_fixture(in_alr: bool) -> (ProbeControl, Instant) {
         let now = Instant::now();
         let mut pc = ProbeControl::new();
@@ -864,6 +885,37 @@ mod test {
             assert_eq!(probe.target_bitrate(), Bitrate::mbps(1));
             assert_eq!(probe.is_alr_probe(), in_alr);
             assert!(pc.handle_timeout(now).is_none(), "only one capped probe");
+        }
+    }
+
+    #[test]
+    fn allocation_increases_wait_for_the_current_probe_result() {
+        for in_alr in [false, true] {
+            let (mut pc, now) = allocation_probe_fixture(in_alr);
+            pc.set_desired_bitrate(Bitrate::kbps(750));
+            assert_eq!(
+                pc.handle_timeout(now).unwrap().target_bitrate(),
+                Bitrate::kbps(750)
+            );
+            assert_eq!(
+                pc.handle_timeout(now).unwrap().target_bitrate(),
+                Bitrate::mbps(1)
+            );
+
+            let waiting = now + Duration::from_millis(100);
+            pc.set_desired_bitrate(Bitrate::kbps(751));
+            assert!(pc.handle_timeout(waiting).is_none());
+            let settled = now + MAX_WAITING_TIME_FOR_PROBING_RESULT + Duration::from_millis(1);
+            pc.set_desired_bitrate(Bitrate::kbps(751));
+            assert!(
+                pc.handle_timeout(settled).is_none(),
+                "do not replay a consumed increase"
+            );
+            pc.set_desired_bitrate(Bitrate::kbps(752));
+            assert_eq!(
+                pc.handle_timeout(settled).unwrap().target_bitrate(),
+                Bitrate::kbps(752)
+            );
         }
     }
 
