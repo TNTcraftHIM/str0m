@@ -77,10 +77,6 @@ pub struct ProbeControl {
 
     next_cluster_id: TwccClusterId,
     pending: VecDeque<ProbeClusterConfig>,
-
-    scheduled_exponential: Option<Instant>,
-    scheduled_periodic_alr: Option<Instant>,
-    scheduled_stagnant: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -115,9 +111,6 @@ impl Default for ProbeControl {
             large_drop: None,
             last_stagnant: None,
             pending: VecDeque::new(),
-            scheduled_exponential: None,
-            scheduled_periodic_alr: None,
-            scheduled_stagnant: None,
         }
     }
 }
@@ -141,9 +134,6 @@ impl ProbeControl {
             self.last_stagnant = None;
             self.last_probe = None;
             self.prev_estimate = None;
-            self.scheduled_exponential = None;
-            self.scheduled_periodic_alr = None;
-            self.scheduled_stagnant = None;
             self.next_timeout = not_happening();
         }
     }
@@ -202,9 +192,6 @@ impl ProbeControl {
 
     fn request_immediate(&mut self) {
         self.next_timeout = already_happened();
-        self.scheduled_exponential = None;
-        self.scheduled_periodic_alr = None;
-        self.scheduled_stagnant = None;
     }
 
     pub fn poll_timeout(&self) -> Instant {
@@ -261,7 +248,7 @@ impl ProbeControl {
         self.prev_estimate = Some(estimate);
 
         // Update timeout based on current state.
-        self.next_timeout = self.compute_next_timeout(now);
+        self.next_timeout = self.compute_next_timeout(now, desired, estimate);
 
         if !self.pending.is_empty() {
             self.request_immediate();
@@ -300,26 +287,14 @@ impl ProbeControl {
     }
 
     fn maybe_exponential(&mut self, now: Instant, desired: Bitrate, estimate: Bitrate) -> bool {
-        // Wait for pending probes to be dispatched first.
-        if !self.pending.is_empty() {
-            return false;
-        }
-
-        // Need a previous probe to continue from.
+        // Continue discovery only on a changed estimate within the result window.
         let Some(last) = self.last_probe else {
             return false;
         };
-
-        // Estimate must exceed 70% of last probe rate to trigger further probing.
-        if estimate < last.further {
-            return false;
-        }
-
-        let is_same = Some(estimate) == last.was_estimate;
-        let time_since = self.time_since_last_probe(now);
-
-        // Don't re-probe at the same estimate; wait for new result or timeout.
-        if is_same && time_since < MAX_WAITING_TIME_FOR_PROBING_RESULT {
+        if self.time_since_last_probe(now) >= MAX_WAITING_TIME_FOR_PROBING_RESULT
+            || Some(estimate) == last.was_estimate
+            || estimate < last.further
+        {
             return false;
         }
 
@@ -564,35 +539,29 @@ impl ProbeControl {
         });
     }
 
-    fn compute_next_timeout(&mut self, now: Instant) -> Instant {
-        // Exponential probing: wait for probe result before re-probing at same estimate.
-        // This handles the case where we sent a probe but haven't received updated estimate yet.
-        if let Some(last) = &self.last_probe {
-            if matches!(last.kind, ProbeKind::Initial | ProbeKind::Exponential) {
-                if self.scheduled_exponential.is_none() {
-                    self.scheduled_exponential = Some(now + MAX_WAITING_TIME_FOR_PROBING_RESULT);
-                }
-                return self.scheduled_exponential.unwrap();
-            }
+    fn compute_next_timeout(&self, now: Instant, desired: Bitrate, estimate: Bitrate) -> Instant {
+        if self.is_waiting_for_probe_result(now) {
+            // Let other probe types proceed once discovery has settled.
+            return self.last_when().unwrap() + MAX_WAITING_TIME_FOR_PROBING_RESULT;
         }
 
-        // ALR periodic probing
-        if self.in_alr() {
-            if self.scheduled_periodic_alr.is_none() {
-                self.scheduled_periodic_alr = Some(now + MIN_TIME_BETWEEN_ALR_PROBES);
-            }
-            return self.scheduled_periodic_alr.unwrap();
-        }
+        let next = if self.in_alr() {
+            self.last_when()
+                .map(|last| last + MIN_TIME_BETWEEN_ALR_PROBES)
+        } else if desired > estimate {
+            self.last_estimate_change.map(|last_change| {
+                let last = self
+                    .last_stagnant
+                    .map_or(last_change, |probe| probe.max(last_change));
+                last + MIN_TIME_BETWEEN_STAGNANT_PROBES
+            })
+        } else {
+            None
+        };
 
-        // Stagnant probing (only when not in ALR)
-        if !self.in_alr() {
-            if self.scheduled_stagnant.is_none() {
-                self.scheduled_stagnant = Some(now + MIN_TIME_BETWEEN_STAGNANT_PROBES);
-            }
-            return self.scheduled_stagnant.unwrap();
-        }
-
-        not_happening()
+        // A deadline already considered in this call must not fire again.
+        next.filter(|deadline| *deadline > now)
+            .unwrap_or_else(not_happening)
     }
 
     fn can_probe(&self, estimate: Bitrate) -> bool {
@@ -625,7 +594,7 @@ impl ProbeControl {
             self.last_probe.map(|p| p.kind),
             Some(ProbeKind::Initial | ProbeKind::Exponential | ProbeKind::Allocation { .. })
         );
-        waiting && self.time_since_last_probe(now) <= MAX_WAITING_TIME_FOR_PROBING_RESULT
+        waiting && self.time_since_last_probe(now) < MAX_WAITING_TIME_FOR_PROBING_RESULT
     }
 
     fn last_when(&self) -> Option<Instant> {
@@ -731,25 +700,70 @@ mod test {
     }
 
     #[test]
+    fn capped_discovery_deadline_is_consumed() {
+        let start = Instant::now();
+        let estimate = Bitrate::mbps(1);
+
+        for desired in [Bitrate::kbps(250), Bitrate::kbps(500)] {
+            let mut pc = ProbeControl::new();
+            pc.enable(true);
+            pc.set_desired_bitrate(desired);
+            pc.set_estimated_bitrate(estimate, BandwidthLimitedCause::DelayBasedLimited);
+            pc.set_alr_start_time(start);
+
+            for _ in 0..2 {
+                assert!(pc.poll_timeout() <= start);
+                assert_eq!(
+                    pc.handle_timeout(start).unwrap().target_bitrate(),
+                    desired * MAX_PROBE_BITRATE_FACTOR
+                );
+            }
+            assert!(pc.handle_timeout(start).is_none());
+
+            let due = pc.poll_timeout();
+            assert_eq!(due, start + MAX_WAITING_TIME_FOR_PROBING_RESULT);
+            assert!(pc.handle_timeout(due).is_none());
+            assert_eq!(pc.poll_timeout(), start + MIN_TIME_BETWEEN_ALR_PROBES);
+            assert!(pc.handle_timeout(due).is_none());
+
+            pc.set_desired_bitrate(Bitrate::mbps(4));
+            assert!(pc.poll_timeout() <= due);
+            assert!(pc.handle_timeout(due).unwrap().target_bitrate() > estimate);
+            assert!(pc.handle_timeout(due).is_none());
+            assert!(pc.poll_timeout() > due);
+        }
+    }
+
+    #[test]
     fn further_probe_is_triggered_when_probe_result_is_high_enough() {
-        let mut pc = ProbeControl::new();
-        pc.enable(true);
-        let now = Instant::now();
+        for periodic in [false, true] {
+            let now = Instant::now();
+            let mut pc = ProbeControl::new();
+            pc.enable(true);
+            pc.set_desired_bitrate(Bitrate::mbps(50));
+            pc.set_estimated_bitrate(Bitrate::mbps(1), BandwidthLimitedCause::DelayBasedLimited);
+            let _ = pc.handle_timeout(now).unwrap();
+            let _ = pc.handle_timeout(now).unwrap();
 
-        pc.enable(true);
-        pc.set_desired_bitrate(Bitrate::mbps(50));
-        pc.set_estimated_bitrate(Bitrate::mbps(1), BandwidthLimitedCause::DelayBasedLimited);
+            let sent = if periodic {
+                pc.set_alr_start_time(now);
+                assert!(pc.handle_timeout(now).is_none());
+                let expiry = pc.poll_timeout();
+                assert!(pc.handle_timeout(expiry).is_none());
+                let due = pc.poll_timeout();
+                assert!(pc.handle_timeout(due).unwrap().is_alr_probe());
+                assert!(pc.handle_timeout(due).is_none());
+                assert!(pc.poll_timeout() > due);
+                due
+            } else {
+                now
+            };
 
-        // Drain initial two probes.
-        let _ = pc.handle_timeout(now).unwrap();
-        let _ = pc.handle_timeout(now).unwrap();
-
-        // WebRTC rule: if measured bitrate > min_bitrate_to_probe_further, probe at 2x measured.
-        // min_bitrate_to_probe_further is 0.7 * last_probe_rate (6x start) = 4.2 Mbps.
-        pc.set_estimated_bitrate(Bitrate::mbps(5), BandwidthLimitedCause::DelayBasedLimited);
-
-        let p = pc.handle_timeout(now + Duration::from_millis(10)).unwrap();
-        assert_eq!(p.target_bitrate(), Bitrate::mbps(10));
+            // The new estimate clears the threshold for either discovery target.
+            pc.set_estimated_bitrate(Bitrate::mbps(5), BandwidthLimitedCause::DelayBasedLimited);
+            let p = pc.handle_timeout(sent + Duration::from_millis(10)).unwrap();
+            assert_eq!(p.target_bitrate(), Bitrate::mbps(10));
+        }
     }
 
     #[test]
