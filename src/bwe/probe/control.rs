@@ -841,7 +841,7 @@ mod test {
         let mut pc = ProbeControl::new();
         pc.enable(true);
         let now = Instant::now();
-        pc.set_desired_bitrate(Bitrate::INFINITY);
+        pc.set_desired_bitrate(Bitrate::MAX);
         pc.set_estimated_bitrate(Bitrate::mbps(8), BandwidthLimitedCause::DelayBasedLimited);
         assert_eq!(
             pc.handle_timeout(now).unwrap().target_bitrate(),
@@ -849,7 +849,7 @@ mod test {
         );
         pc.set_desired_bitrate(Bitrate::ZERO);
         assert!(pc.handle_timeout(now).is_none());
-        pc.set_desired_bitrate(Bitrate::INFINITY);
+        pc.set_desired_bitrate(Bitrate::MAX);
         assert_eq!(
             pc.handle_timeout(now).unwrap().target_bitrate(),
             Bitrate::mbps(24)

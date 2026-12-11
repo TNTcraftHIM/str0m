@@ -48,11 +48,6 @@ fn finite_demand_periodic_probe() -> Result<(), RtcError> {
 }
 
 #[test]
-fn unbounded_demand_periodic_probe() -> Result<(), RtcError> {
-    check_quiet_then_resume(Bitrate::INFINITY)
-}
-
-#[test]
 fn maximum_demand_periodic_probe() -> Result<(), RtcError> {
     check_quiet_then_resume(Bitrate::MAX)
 }
